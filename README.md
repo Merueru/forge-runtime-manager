@@ -1,6 +1,6 @@
-# Forge Runtime Manager 🔎
+# Forge Runtime Manager
 
-Safety-focused runtime monitor for Stable Diffusion WebUI Forge.
+Runtime monitor and memory controls for Stable Diffusion WebUI Forge and Forge Neo.
 
 Forge Runtime Manager helps make memory pressure easier to see and gives Forge
 a chance to interrupt generation before the whole system becomes unresponsive.
@@ -16,7 +16,8 @@ to keep the UI usable and make risky runtime states visible.
 
 ## Features
 
-- RAM and VRAM status panel inside the Forge UI
+- GPU-wide VRAM, system RAM, and Forge process memory in the generation panel
+- Manual model unload and a one-shot LoRA reapply for ADetailer Neo
 - Memory pressure states: normal, elevated, high, and critical
 - CPU swap detection based on Forge console output
 - Emergency stop when free system RAM drops below user-defined thresholds
@@ -26,6 +27,19 @@ to keep the UI usable and make risky runtime states visible.
 - Read-only maintenance checks for git state, update script safety, startup
   install behavior, and extension `install.py` files
 - Telemetry export for troubleshooting recent runtime events
+
+## Memory Controls
+
+**Unload Models** uses Forge's built-in unload while it is idle. The next generation
+loads the models again. GPU-wide VRAM includes allocations from other processes. The
+Forge process reading shows private memory on Windows and resident memory where a
+private-memory counter is unavailable.
+
+**Reapply LoRAs on Next ADetailer Pass** clears Forge's LoRA reuse key on the next
+ADetailer Neo pass with explicit LoRA tags. Forge reapplies those LoRAs to the
+selected checkpoint at their configured weights. Click the button again before
+the pass to cancel. After it runs, the console records the reapply. This helps
+test whether a reused patch contributes to artifacts.
 
 ## Emergency Stop
 
@@ -72,15 +86,10 @@ not be installed automatically afterward.
 
 ## FP8 Helper
 
-The FP8 helper can add or remove:
-
-```text
---unet-in-fp8-e4m3fn
-```
-
-This can reduce model VRAM usage on supported NVIDIA GPUs, especially RTX 30/40
-series cards. The helper edits the launch argument only; Forge still needs to be
-restarted before the change takes effect.
+The FP8 helper uses the flag supported by the installed build. On Forge Neo this
+is `--fp8_e4m3fn-unet`. Changes to `webui-user.bat` take effect after a restart.
+The launch argument advisor lists only recommendations accepted by the current
+Forge argument parsers.
 
 ## Maintenance Checks
 
@@ -89,7 +98,7 @@ pulling updates or changing files:
 
 - current git branch and commit
 - whether the Forge worktree has local changes
-- whether `update.bat` contains risky commands such as `git reset --hard`
+- whether Forge or Neo update scripts contain commands such as `git reset --hard`
 - whether `--skip-install` is active
 - whether extension `install.py` files may run startup dependency checks
 - whether `psutil` is available for RAM monitoring
@@ -123,9 +132,7 @@ pressure checks will be limited.
 - It only edits `webui-user.bat` when the user clicks an explicit apply button.
 - Telemetry export writes a local `telemetry.json` file inside the extension
   folder.
-- Emergency Stop now also updates the Generate controls to the Interrupting state
-  when the interrupt is triggered by the runtime monitor rather than by clicking the UI button.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE)
+MIT License. See [LICENSE](LICENSE).
