@@ -19,11 +19,13 @@ import threading
 import collections
 import subprocess
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 
 import gradio as gr
 import modules.scripts as scripts
-from modules import script_callbacks, shared
+from modules import cmd_args, extra_networks, script_callbacks, sd_models, shared
+from modules.call_queue import queue_lock
 from modules.shared import opts
 from modules.ui_components import InputAccordion
 
@@ -34,7 +36,7 @@ except ImportError:
     TORCH_AVAILABLE = False
 
 try:
-    from backend import memory_management
+    from backend import args as backend_args, memory_management
     FORGE_MEMORY_AVAILABLE = True
 except ImportError:
     FORGE_MEMORY_AVAILABLE = False
@@ -45,7 +47,7 @@ try:
 except ImportError:
     PSUTIL_AVAILABLE = False
 
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 DISPLAY_NAME = "Forge Runtime Manager"
 
 
@@ -55,7 +57,6 @@ DISPLAY_NAME = "Forge Runtime Manager"
 EXTENSION_DIR = Path(__file__).parent.parent
 WEBUI_DIR     = Path(__file__).parent.parent.parent.parent
 BAT_FILE      = WEBUI_DIR / "webui-user.bat"
-UPDATE_BAT_FILE = WEBUI_DIR.parent / "update.bat"
 EXTENSIONS_DIR = WEBUI_DIR / "extensions"
 TELEMETRY_FILE = EXTENSION_DIR / "telemetry.json"
 BAT_BACKUP_FILE = WEBUI_DIR / "webui-user.bat.forge-runtime-manager.bak"
@@ -135,7 +136,7 @@ def get_vram_info():
     if not TORCH_AVAILABLE or not torch.cuda.is_available():
         return None
     try:
-        free_bytes, total_bytes = torch.cuda.mem_get_info(0)
+        free_bytes, total_bytes = torch.cuda.mem_get_info(torch.cuda.current_device())
         used_bytes = total_bytes - free_bytes
         return (used_bytes / 1024**2, total_bytes / 1024**2, free_bytes / 1024**2)
     except Exception:
@@ -149,6 +150,19 @@ def get_ram_info():
         mem = psutil.virtual_memory()
         return (mem.used / 1024**2, mem.total / 1024**2, mem.available / 1024**2)
     except Exception:
+        return None
+
+
+def get_process_ram_mb():
+    if not PSUTIL_AVAILABLE:
+        return None
+    try:
+        usage = psutil.Process().memory_info()
+        # Windows reports private commit separately from the shared working set.
+        if hasattr(usage, "private"):
+            return usage.private / 1024**2, "private"
+        return usage.rss / 1024**2, "RSS"
+    except (psutil.Error, OSError):
         return None
 
 
@@ -348,6 +362,65 @@ def scaled_cleanup(state):
             print(f"[ForgeRuntimeManager] cleanup error: {e}")
 
 
+def unload_models():
+    if not queue_lock.acquire(blocking=False):
+        return "Forge is running a job. Wait for it to finish."
+    try:
+        before = get_vram_info()
+        sd_models.unload_model_weights()
+        after = get_vram_info()
+        log_event("manual_unload", {
+            "gpu_used_before_mb": before[0] if before else None,
+            "gpu_used_after_mb": after[0] if after else None,
+        })
+        message = "Models unloaded. Forge will load them again on demand."
+        if before and after:
+            message += f" GPU VRAM used: {before[0]:.0f} → {after[0]:.0f} MB."
+        return message
+    finally:
+        queue_lock.release()
+
+
+def toggle_lora_reapply():
+    # Arm the existing LoRA activation, after Forge has selected the checkpoint.
+    if not queue_lock.acquire(blocking=False):
+        return "Forge is running a job. Wait for it to finish."
+    try:
+        lora = extra_networks.extra_network_registry.get("lora")
+        if lora is None:
+            return "The built-in LoRA loader is unavailable."
+
+        activate = lora.activate
+        if hasattr(activate, "_frm_cancel_reapply"):
+            activate._frm_cancel_reapply()
+            return "LoRA reapply canceled."
+
+        armed = True
+
+        def cancel():
+            nonlocal armed
+            armed = False
+            if lora.activate is reapply_once:
+                lora.activate = activate
+
+        @wraps(activate)
+        def reapply_once(p, params):
+            if armed and getattr(p, "_ad_inner", False) and params:
+                model = p.sd_model
+                if hasattr(model, "current_lora_hash"):
+                    cancel()
+                    model.current_lora_hash = None
+                    print("[ForgeRuntimeManager] Reapplying LoRAs for ADetailer at their configured weights")
+                    log_event("adetailer_lora_reapply")
+            return activate(p, params)
+
+        reapply_once._frm_cancel_reapply = cancel
+        lora.activate = reapply_once
+        return "Armed. The next ADetailer pass with LoRAs will reload them at their configured weights. Click again to cancel."
+    finally:
+        queue_lock.release()
+
+
 def log_memory_state(label=""):
     vram = get_vram_info()
     ram  = get_ram_info()
@@ -356,7 +429,11 @@ def log_memory_state(label=""):
         print(f"[ForgeRuntimeManager] {label} VRAM: {u:.0f}/{t:.0f} MB ({u/t*100:.1f}%)")
     if ram:
         u, t, f = ram
-        print(f"[ForgeRuntimeManager] {label} RAM:  {u:.0f}/{t:.0f} MB ({f:.0f} MB free)")
+        print(f"[ForgeRuntimeManager] {label} system RAM: {u:.0f}/{t:.0f} MB ({f:.0f} MB available)")
+    process_ram = get_process_ram_mb()
+    if process_ram:
+        used, measurement = process_ram
+        print(f"[ForgeRuntimeManager] {label} Forge process RAM: {used:.0f} MB ({measurement})")
 
 
 # -----------------------------------------------------------------------------
@@ -399,6 +476,18 @@ def get_swap_detector():
 # -----------------------------------------------------------------------------
 # FP8 helpers
 # -----------------------------------------------------------------------------
+def supported_launch_args():
+    webui_parser = getattr(cmd_args, "_parser", cmd_args.parser)
+    supported = set(webui_parser._option_string_actions)
+    if FORGE_MEMORY_AVAILABLE:
+        supported.update(backend_args.parser._option_string_actions)
+    return supported
+
+
+FP8_E4M3_ARG = "--fp8_e4m3fn-unet" if "--fp8_e4m3fn-unet" in supported_launch_args() else "--unet-in-fp8-e4m3fn"
+FP8_E5M2_ARG = "--fp8_e5m2-unet" if "--fp8_e5m2-unet" in supported_launch_args() else "--unet-in-fp8-e5m2"
+
+
 def is_fp8_active():
     if not TORCH_AVAILABLE:
         return False
@@ -419,7 +508,7 @@ def is_fp8_in_bat():
     try:
         if not BAT_FILE.exists():
             return False
-        return "--unet-in-fp8-e4m3fn" in BAT_FILE.read_text(encoding="utf-8", errors="ignore")
+        return FP8_E4M3_ARG in read_bat_args()
     except Exception:
         return False
 
@@ -440,11 +529,11 @@ def backup_bat_file():
 
 
 def add_fp8_to_bat():
-    return add_arg_to_bat("--unet-in-fp8-e4m3fn")
+    return add_arg_to_bat(FP8_E4M3_ARG)
 
 
 def remove_fp8_from_bat():
-    return remove_arg_from_bat("--unet-in-fp8-e4m3fn")
+    return remove_arg_from_bat(FP8_E4M3_ARG)
 
 
 def should_recommend_fp8():
@@ -452,7 +541,7 @@ def should_recommend_fp8():
     if not vram:
         return False
     _, total, _ = vram
-    return total < 10 * 1024 and _swap_detected_count > 0
+    return FP8_E4M3_ARG in supported_launch_args() and total < 10 * 1024 and get_swap_score() >= 5.0
 
 
 # -----------------------------------------------------------------------------
@@ -617,22 +706,20 @@ FORGE_REMOVED_ARGS = {
 # show_when_fn: function() -> bool, True = show this recommendation
 FORGE_VALID_ARGS = [
     (
-        "--unet-in-fp8-e4m3fn",
-        "FP8 (e4m3fn) - halve model VRAM",
-        "Stores model weights in FP8. Cuts VRAM usage ~50%. Minimal quality difference.",
-        "Best for RTX 30/40 series. Recommended when CPU swap is detected. "
-        "Incompatible with --unet-in-fp8-e5m2 (use one or the other).",
-        lambda: _swap_detected_count > 0,
-        ["--unet-in-fp8-e5m2"],
+        FP8_E4M3_ARG,
+        "FP8 (e4m3fn) UNet storage",
+        "May lower memory use when model weights are repeatedly offloaded.",
+        "Changes storage precision and may affect output. Test with the same seed.",
+        should_recommend_fp8,
+        [FP8_E5M2_ARG, "--fp32-unet", "--bf16-unet", "--fp16-unet", "--fp8_e8m0fnu-unet"],
     ),
     (
-        "--unet-in-fp8-e5m2",
-        "FP8 (e5m2) - alternative FP8 variant",
+        FP8_E5M2_ARG,
+        "FP8 (e5m2) UNet storage",
         "Alternative FP8 format with wider range but less precision.",
-        "Use if e4m3fn causes artifacts on your specific model. "
-        "Less common than e4m3fn. Incompatible with --unet-in-fp8-e4m3fn.",
-        lambda: False,  # Only show if user explicitly looks  not auto-recommended
-        ["--unet-in-fp8-e4m3fn"],
+        "Choose one UNet precision flag.",
+        lambda: False,
+        [FP8_E4M3_ARG],
     ),
     (
         "--always-offload-from-vram",
@@ -651,7 +738,7 @@ FORGE_VALID_ARGS = [
         "Recommended for RTX 30/40 series with recent drivers. "
         "May cause issues on very old drivers (pre-2021). "
         "Generally safe and beneficial.",
-        lambda: True,
+        lambda: bool(TORCH_AVAILABLE and torch.cuda.is_available()),
         [],
     ),
     (
@@ -677,9 +764,10 @@ FORGE_VALID_ARGS = [
 
 def recommended_launch_args():
     current_args = read_bat_args()
+    supported = supported_launch_args()
     recs = []
     for arg, label, short_desc, long_desc, show_when_fn, conflicts in FORGE_VALID_ARGS:
-        if arg in current_args:
+        if arg not in supported or arg in current_args:
             continue
         if any(c in current_args for c in conflicts):
             continue
@@ -711,7 +799,12 @@ def read_bat_args():
 
 
 def add_arg_to_bat(arg):
-    """Add a single argument to COMMANDLINE_ARGS in bat file."""
+    """Add a supported advisor argument to COMMANDLINE_ARGS in bat file."""
+    options = {entry[0]: entry[-1] for entry in FORGE_VALID_ARGS}
+    if arg not in options or arg not in supported_launch_args():
+        return False, "Argument unavailable on this Forge build."
+    if read_bat_args().intersection(options[arg]):
+        return False, f"{arg} conflicts with an existing launch argument."
     try:
         if not BAT_FILE.exists():
             return False, "webui-user.bat not found"
@@ -778,12 +871,17 @@ def build_launch_args_html():
     - Details hidden behind <details> tag  not cluttering the view
     """
     current_args = read_bat_args()
-    vram = get_vram_info()
+    supported = supported_launch_args()
     lines = []
-
-    #  Warn about args that do nothing in Forge 
-    useless_found = [(arg, desc) for arg, desc in FORGE_REMOVED_ARGS.items()
-                     if arg in current_args]
+ 
+    #  Warn about obsolete flags on this build.
+    legacy_args = {**FORGE_REMOVED_ARGS, **dict.fromkeys(
+        ("--unet-in-fp8-e4m3fn", "--unet-in-fp8-e5m2", "--opt-channelslast",
+         "--always-offload-from-vram", "--disable-nan-check"),
+        "Unavailable on this Forge build.",
+    )}
+    useless_found = [(arg, desc) for arg, desc in legacy_args.items()
+                     if arg in current_args and arg not in supported]
     if useless_found:
         lines.append("<div style='background:#2c1810;border:1px solid #e74c3c;border-radius:4px;"
                      "padding:6px 8px;margin-bottom:8px;font-family:monospace;font-size:11px'>")
@@ -806,11 +904,11 @@ def build_launch_args_html():
             recs.append((arg, label, short_desc, long_desc))
 
     #  Render active 
-    if current_args & {a for a, *_ in FORGE_VALID_ARGS}:
+    if current_args & supported & {a for a, *_ in FORGE_VALID_ARGS}:
         lines.append("<div style='font-family:monospace;font-size:11px;margin-bottom:6px'>")
         lines.append("<span style='color:#888'>Active:</span> ")
         for arg, label, *_ in FORGE_VALID_ARGS:
-            if arg in current_args:
+            if arg in current_args and arg in supported:
                 lines.append(f"<span style='color:#2ecc71;margin-right:6px' "
                               f"title='{label}'>OK {arg}</span>")
         lines.append("</div>")
@@ -929,7 +1027,7 @@ def build_maintenance_html():
     code, branch, err, git_used = run_git(["branch", "--show-current"])
     _, commit, _, _ = run_git(["rev-parse", "--short", "HEAD"])
     status_code, status, status_err, _ = run_git(["status", "--short"])
-    if code == 0 and commit:
+    if code == 0 and status_code == 0 and commit:
         dirty_count = len([line for line in status.splitlines() if line.strip()])
         if dirty_count:
             detail = f"{branch or 'unknown'} @ {commit}; {dirty_count} local change(s). Update should be manual."
@@ -938,17 +1036,32 @@ def build_maintenance_html():
             detail = f"{branch or 'unknown'} @ {commit}; clean. git: {git_used}"
             lines.append(maintenance_badge("Git worktree", "ok", detail))
     else:
-        lines.append(maintenance_badge("Git worktree", "warn", err or status_err or "Unable to read git status."))
+        detail = err or status_err or "Unable to read git status."
+        if "dubious ownership" in detail.lower():
+            detail = "Git blocked this checkout because its owner differs from the current Windows account."
+        lines.append(maintenance_badge("Git worktree", "warn", detail))
 
-    update_text = read_file_text(UPDATE_BAT_FILE)
-    if not update_text:
-        lines.append(maintenance_badge("Update script", "warn", "update.bat not found or unreadable."))
-    elif "reset --hard" in update_text:
-        lines.append(maintenance_badge("Update script", "bad", "Contains git reset --hard. Do not use until reviewed."))
-    elif "pull --ff-only" in update_text and "Local changes detected" in update_text:
-        lines.append(maintenance_badge("Update script", "ok", "Safe mode: refuses local changes and never resets automatically."))
-    else:
-        lines.append(maintenance_badge("Update script", "info", "No reset --hard found, but script is not the known safe template."))
+    update_scripts = [
+        WEBUI_DIR / "update.bat", WEBUI_DIR.parent / "update.bat",
+        *sorted(WEBUI_DIR.glob("update-forge-neo*.bat")),
+    ]
+    found_script = False
+    for path in update_scripts:
+        if not path.is_file():
+            continue
+        found_script = True
+        update_text = read_file_text(path)
+        if not update_text:
+            state, detail = "warn", "Unreadable or empty."
+        elif re.search(r"\breset\s+--hard\b", update_text, re.IGNORECASE):
+            state, detail = "bad", "Contains git reset --hard."
+        elif "pull --ff-only" in update_text and "Local changes detected" in update_text:
+            state, detail = "ok", "Uses fast-forward updates and checks for local changes."
+        else:
+            state, detail = "info", "Found. No git reset --hard detected."
+        lines.append(maintenance_badge(path.name, state, detail))
+    if not found_script:
+        lines.append(maintenance_badge("Update script", "info", "No Forge update script found."))
 
     bat_text = read_file_text(BAT_FILE)
     current_args = read_bat_args()
@@ -1027,7 +1140,7 @@ def build_status_html():
         pct = u/t*100
         c = "#e74c3c" if pct > 85 else "#f39c12" if pct > 70 else "#2ecc71"
         lines.append(f"<div style='font-family:monospace;font-size:12px;margin-bottom:3px'>"
-                     f"<span style='color:#888'>VRAM:</span> <b>{u:.0f}/{t:.0f} MB</b> "
+                     f"<span style='color:#888'>GPU VRAM (total):</span> <b>{u:.0f}/{t:.0f} MB</b> "
                      f"<span style='color:{c}'>({pct:.0f}%)</span></div>")
 
     # RAM
@@ -1036,8 +1149,14 @@ def build_status_html():
         c = "#e74c3c" if f < 1500 else "#f39c12" if f < 3000 else "#2ecc71"
         warn = " - low!" if f < 1500 else ""
         lines.append(f"<div style='font-family:monospace;font-size:12px;margin-bottom:3px'>"
-                     f"<span style='color:#888'>RAM: </span> <b>{u:.0f}/{t:.0f} MB</b> "
+                     f"<span style='color:#888'>System RAM: </span> <b>{u:.0f}/{t:.0f} MB</b> "
                      f"<span style='color:{c}'>({f:.0f} MB free{warn})</span></div>")
+
+    process_ram = get_process_ram_mb()
+    if process_ram:
+        used, measurement = process_ram
+        lines.append("<div style='font-family:monospace;font-size:12px;margin-bottom:3px'>"
+                     f"<span style='color:#888'>Forge process RAM ({measurement}):</span> <b>{used:.0f} MB</b></div>")
 
     # Recovery
     if _consecutive_stable > 0 and score > 0:
@@ -1057,12 +1176,12 @@ def build_status_html():
     if is_fp8_active():
         lines.append("<div style='font-family:monospace;font-size:12px;margin-top:6px;"
                      "background:#0d2b1a;border:1px solid #2ecc71;border-radius:4px;padding:5px'>"
-                     "<span style='color:#2ecc71'>FP8 active</span> - model VRAM halved</div>")
+                     "<span style='color:#2ecc71'>FP8 weights detected</span></div>")
     elif should_recommend_fp8():
         lines.append("<div style='font-family:monospace;font-size:12px;margin-top:6px;"
                      "background:#2c1810;border:1px solid #e74c3c;border-radius:4px;padding:6px'>"
                      "<b style='color:#e74c3c'>CPU Swap Detected</b><br>"
-                     "Add to webui-user.bat: <code>--unet-in-fp8-e4m3fn</code><br>"
+                     f"Optional UNet storage flag: <code>{FP8_E4M3_ARG}</code><br>"
                      "<span style='color:#aaa;font-size:11px'>Or use the FP8 section below.</span></div>")
 
     # RAM critical
@@ -1137,12 +1256,26 @@ class ForgeRuntimeManagerScript(scripts.Script):
                 elem_id="forge_runtime_manager_refresh"
             )
             refresh_btn.click(fn=build_status_html, outputs=status_html)
+            with gr.Row():
+                unload_btn = gr.Button("Unload Models", size="sm")
+                reapply_btn = gr.Button("Reapply LoRAs on Next ADetailer Pass", size="sm")
+            memory_action_status = gr.Markdown()
+
+            def do_unload():
+                try:
+                    message = unload_models()
+                except Exception as exc:
+                    message = f"Unload failed: {exc}"
+                return html_escape(message), build_status_html()
+
+            unload_btn.click(fn=do_unload, outputs=[memory_action_status, status_html], queue=False)
+            reapply_btn.click(fn=toggle_lora_reapply, outputs=memory_action_status, queue=False)
 
             gr.HTML("<hr style='border-color:#333;margin:8px 0'>")
 
             #  FP8 
             gr.HTML("<div style='font-size:12px;color:#aaa;margin-bottom:6px' "
-                    "title='Adds or removes --unet-in-fp8-e4m3fn in webui-user.bat. "
+                    f"title='Adds or removes {FP8_E4M3_ARG} in webui-user.bat. "
                     "This can reduce model VRAM use, but you must restart Forge to apply it.'>"
                     "<b style='color:#ddd'>FP8 Mode</b> - manual bat edit, restart required</div>")
 
@@ -1427,6 +1560,7 @@ def on_model_loaded(sd_model):
 def _idle_monitor():
     global _idle_thread_running
     _idle_thread_running = True
+    last_idle_unload = None
     while True:
         time.sleep(30)
 
@@ -1437,17 +1571,20 @@ def _idle_monitor():
         check_emergency_stop()
 
         idle_min = getattr(opts, "forge_opt_idle_unload_minutes", 0)
-        if idle_min > 0:
+        if not idle_min or _last_generation_time == last_idle_unload:
+            continue
+        if not queue_lock.acquire(blocking=False):
+            continue
+        try:
             elapsed = (time.time() - _last_generation_time) / 60
-            if elapsed >= idle_min:
-                try:
-                    if FORGE_MEMORY_AVAILABLE and shared.sd_model is not None:
-                        print(f"[ForgeRuntimeManager] Idle {elapsed:.1f} min  unloading")
-                        memory_management.unload_all_models()
-                        scaled_cleanup(PRESSURE_HIGH)
-                        log_event("idle_unload", {"minutes": round(elapsed, 1)})
-                except Exception as e:
-                    print(f"[ForgeRuntimeManager] idle error: {e}")
+            if elapsed >= idle_min and getattr(sd_models.model_data.sd_model, "forge_objects", None):
+                sd_models.unload_model_weights()
+                last_idle_unload = _last_generation_time
+                log_event("idle_unload", {"minutes": round(elapsed, 1)})
+        except Exception as exc:
+            print(f"[ForgeRuntimeManager] idle error: {exc}")
+        finally:
+            queue_lock.release()
 
 
 def on_before_ui():
